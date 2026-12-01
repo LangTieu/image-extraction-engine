@@ -90,7 +90,7 @@
 ## Gates (exit codes) — re-run in the fix round
 
 ```
-.venv/bin/python -m pytest -q                     exit=0  (244 passed)
+.venv/bin/python -m pytest -q                     exit=0  (240 passed)
 python -m benchmark.validate benchmark/seed       exit=0  (35 passed)
 ruff check .                                      exit=0
 mypy engine benchmark service tests               exit=0  (108 source files)
@@ -111,7 +111,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from engine.export.base import ExportOptions, ExportError, get_exporter
+from engine.export.base import ExportError, ExportOptions, get_exporter
 from engine.export.chunks import build_chunks, normalize_text
 from engine.schema.models import (
     BBox,
@@ -144,9 +144,18 @@ def test_order_and_metadata_present():
         assert set(chunk) >= {"chunk_id", "text", "order", "kind", "source", "prov"}
         assert set(chunk["source"]) == {"file_name", "sha256"}
         assert len(chunk["chunk_id"]) == 16 and int(chunk["chunk_id"], 16) >= 0
-        assert chunk["prov"]
     kinds = {c["kind"] for c in chunks}
     assert kinds >= {"table_row"}, f"seed should yield table_row chunks, got {kinds}"
+    # prov fidelity, seed flavour: every seed node has prov null (pre-D1 fixture), so
+    # every seed-derived chunk must have empty prov — and a node that DOES carry
+    # prov must surface it unchanged in its chunk.
+    assert all(c["prov"] == [] for c in chunks), "seed nodes have prov null; chunks must too"
+    single = load_result()
+    single.text_blocks.append(TextBlock(text="with prov", reading_order=999, prov=[page_prov(1)]))
+    match = [c for c in build_chunks(single) if c["text"].startswith("with prov")]
+    assert len(match) == 1 and match[0]["prov"], "chunk of a prov-bearing block must have prov"
+    expected_prov = page_prov(1).model_dump(mode="json")
+    assert match[0]["prov"] == [expected_prov], "chunk prov must equal the block's prov"
 
 
 # --- 2. No chunk spans two pages ---------------------------------------------
@@ -156,11 +165,16 @@ def test_no_chunk_spans_two_pages():
     result = load_result()
     for chunk in build_chunks(result):
         pages = {p["page"] for p in chunk["prov"]}
-        assert pages == {1}, f"chunk {chunk['chunk_id']} spans pages {pages}"
+        # seed is pre-D1 (prov null everywhere), so only prov-bearing chunks
+        # are page-checked; a single-prov chunk can only ever sit on one page.
+        if pages:
+            assert len(pages) == 1, f"chunk {chunk['chunk_id']} spans pages {pages}"
     mixed = load_result()
     mixed.text_blocks.append(TextBlock(text="two page", prov=[page_prov(1), page_prov(2)]))
-    for chunk in build_chunks(mixed):
-        assert chunk["text"] != "two page", "chunk with prov on 2 pages was emitted"
+    mixed.text_blocks.append(TextBlock(text="one page", reading_order=998, prov=[page_prov(1)]))
+    texts = [c["text"] for c in build_chunks(mixed)]
+    assert "two page" not in " ".join(texts), "chunk with prov on 2 pages was emitted"
+    assert any(t.startswith("one page") for t in texts), "single-page chunk was dropped"
 
 
 # --- 3. Rows with different coil IDs are never merged -------------------------
