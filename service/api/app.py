@@ -173,7 +173,7 @@ def create_job(
     export_formats: str | None = Query(default="xlsx,json", description="comma separated"),
     session: Session = Depends(get_db),
 ):
-    """Upload one or more images/PDFs and queue an extraction job."""
+    """Upload one or more images/PDFs/HTML/Markdown files and queue a job."""
     if not files:
         raise HTTPException(422, "at least one file is required")
     if len(files) > settings.max_files_per_job:
@@ -182,6 +182,8 @@ def create_job(
         )
     allowed_types = {t.strip() for t in settings.allowed_upload_types.split(",")}
     max_bytes = settings.max_upload_mb * 1024 * 1024
+    text_types = {"text/html", "text/markdown"}
+    max_text_bytes = settings.max_text_upload_mb * 1024 * 1024
     settings.ensure_dirs()
 
     # Validate every upload BEFORE touching disk so a bad file cannot leave
@@ -193,6 +195,10 @@ def create_job(
         data = up.file.read()
         if len(data) > max_bytes:
             raise HTTPException(413, f"{up.filename}: exceeds {settings.max_upload_mb} MB limit")
+        if up.content_type in text_types and len(data) > max_text_bytes:
+            raise HTTPException(
+                413, f"{up.filename}: exceeds {settings.max_text_upload_mb} MB text limit"
+            )
         mime = up.content_type or "application/octet-stream"
         payloads.append((up.filename or "upload", mime, data))
 

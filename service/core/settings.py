@@ -32,9 +32,13 @@ class Settings(BaseSettings):
 
     # Extraction
     max_upload_mb: int = 20
+    # HTML/Markdown arrive with their text already; 5 MB of source is plenty
+    # and keeps a hostile or accidental dump from stalling the worker.
+    max_text_upload_mb: int = 5
     profile: str = "industrial"  # engine profile passed to the worker
     allowed_upload_types: str = (
-        "image/png,image/jpeg,image/tiff,image/bmp,image/webp,application/pdf"
+        "image/png,image/jpeg,image/tiff,image/bmp,image/webp,application/pdf,"
+        "text/html,text/markdown"
     )
 
     # Security / limits. Empty api_key disables authentication (dev default).

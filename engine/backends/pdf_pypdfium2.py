@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from engine.backends.base import TextDocument
 from engine.preprocessing.errors import CorruptImageError, InputLimitError
 from engine.preprocessing.io import (
     MAX_PDF_PAGES,
@@ -92,3 +93,7 @@ class PypdfiumPdfBackend:
             return pages
         finally:
             pdf.close()
+
+    def load_text(self, path: Path) -> TextDocument | None:
+        """PDFs are rasterized; any text layer is read by the OCR pipeline."""
+        return None

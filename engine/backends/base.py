@@ -8,6 +8,7 @@ objects. The registry keys backends by extension and MIME type.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -36,6 +37,37 @@ class UnsupportedInputError(UnsupportedFormatError):
         self.supported = supported
 
 
+@dataclass
+class TextDocument:
+    """Text-native input that needs no rasterization or OCR.
+
+    ``blocks`` holds ``(text, order)`` pairs in reading order. Image and PDF
+    backends return ``None`` from :meth:`InputBackend.load_text`; text
+    backends return one of these.
+
+    ``plain_text`` is the canonical document text that text provenance
+    ``char_span`` offsets index into: the block texts in list order, joined by
+    a blank line. ``page`` is the 0-based page the text came from (always 0:
+    HTML and Markdown are single-page inputs).
+    """
+
+    blocks: list[tuple[str, int]] = field(default_factory=list)
+    page: int = 0
+
+    @property
+    def plain_text(self) -> str:
+        return "\n\n".join(text for text, _ in self.blocks)
+
+    def char_spans(self) -> list[tuple[int, int]]:
+        """Half-open ``(start, end)`` offsets of each block in ``plain_text``."""
+        spans: list[tuple[int, int]] = []
+        offset = 0
+        for text, _ in self.blocks:
+            spans.append((offset, offset + len(text)))
+            offset += len(text) + 2  # the "\n\n" join separator
+        return spans
+
+
 @runtime_checkable
 class InputBackend(Protocol):
     """A loader for one or more input formats."""
@@ -62,6 +94,10 @@ class InputBackend(Protocol):
         """Decode the file into one LoadedImage per page."""
         ...
 
+    def load_text(self, path: Path) -> TextDocument | None:
+        """Return pre-existing text for text-native formats, else ``None``."""
+        ...
+
 
 _REGISTRY: list[InputBackend] = []
 _DEFAULTS_LOADED = False
@@ -77,12 +113,16 @@ def _ensure_defaults() -> None:
     """
     global _DEFAULTS_LOADED
 
+    from engine.backends.html import HtmlBackend
     from engine.backends.image import PillowImageBackend
+    from engine.backends.markdown import MarkdownBackend
     from engine.backends.pdf_pypdfium2 import PypdfiumPdfBackend
 
     if _DEFAULTS_LOADED:
         return
-    _REGISTRY.extend((PillowImageBackend(), PypdfiumPdfBackend()))
+    _REGISTRY.extend(
+        (PillowImageBackend(), PypdfiumPdfBackend(), HtmlBackend(), MarkdownBackend())
+    )
     _DEFAULTS_LOADED = True
 
 

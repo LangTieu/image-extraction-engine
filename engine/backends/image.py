@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from engine.backends.base import UnsupportedInputError
+from engine.backends.base import TextDocument, UnsupportedInputError
 from engine.preprocessing.errors import CorruptImageError, InputLimitError
 from engine.preprocessing.io import MAX_PIXELS_PER_SIDE, LoadedImage, _sha256_of
 
@@ -97,3 +97,7 @@ class PillowImageBackend:
                 page=None,
             )
         ]
+
+    def load_text(self, path: Path) -> TextDocument | None:
+        """Raster images carry no text layer; OCR runs downstream."""
+        return None

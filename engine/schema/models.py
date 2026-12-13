@@ -10,7 +10,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ExtractionStatus(StrEnum):
@@ -50,7 +50,17 @@ class BBox(BaseModel):
 
 
 class Provenance(BaseModel):
-    """Source position of one node: page + bbox in original-image coordinates.
+    """Source position of one node, in one of two coordinate spaces.
+
+    Pixel inputs (images, rasterized PDFs) use the default
+    ``coord_space="original"``: ``bbox`` is required and is in original-image
+    pixels.
+
+    Text inputs (HTML, Markdown — D6) carry no pixels, so they use
+    ``coord_space="text"`` with a half-open ``char_span`` into the document's
+    plain text (``engine.backends.base.TextDocument.plain_text``: the block
+    texts in reading order joined by a blank line) and ``unit="char"``. Their
+    ``bbox`` is ``None``; no pixel box is ever synthesized.
 
     ``page`` is 0-based (matching ``SourceInfo.page`` and
     ``engine/ocr/pdf.py:PageText.page_index``). ``scale`` records the render
@@ -58,10 +68,33 @@ class Provenance(BaseModel):
     """
 
     page: int | None = None
-    bbox: BBox
-    coord_space: Literal["original"] = "original"
-    unit: Literal["px"] = "px"
+    bbox: BBox | None = None
+    coord_space: Literal["original", "text"] = "original"
+    unit: Literal["px", "char"] = "px"
     scale: float | None = None
+    char_span: tuple[int, int] | None = None
+
+    @model_validator(mode="after")
+    def _coordinates_match_space(self) -> Provenance:
+        if self.coord_space == "text":
+            if self.bbox is not None:
+                raise ValueError("bbox must be omitted when coord_space is 'text'")
+            if self.char_span is None:
+                raise ValueError("char_span is required when coord_space is 'text'")
+            if self.unit != "char":
+                raise ValueError("unit must be 'char' when coord_space is 'text'")
+        else:
+            if self.bbox is None:
+                raise ValueError("bbox is required when coord_space is 'original'")
+            if self.char_span is not None:
+                raise ValueError("char_span is only valid when coord_space is 'text'")
+            if self.unit != "px":
+                raise ValueError("unit must be 'px' when coord_space is 'original'")
+        if self.char_span is not None:
+            start, end = self.char_span
+            if start < 0 or end < start:
+                raise ValueError("char_span must be a non-negative (start, end) pair")
+        return self
 
 
 class SourceInfo(BaseModel):

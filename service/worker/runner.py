@@ -14,10 +14,11 @@ message and the job continues; only a job-level crash marks the job ``failed``.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import logging
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
@@ -27,6 +28,10 @@ from service.core.settings import apply_model_cache_max, settings
 from service.core.status import derive_job_status
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:  # annotations only: engine imports stay lazy at call sites
+    from engine.backends.base import TextDocument
+    from engine.schema.models import ExtractionResult
 
 # The service ships no logging config, so INFO records (e.g. the effective
 # options line) never reach the console: Python's lastResort handler passes
@@ -232,6 +237,52 @@ def _load_image(path: Path, dpi: int = 300):
     return load_input(path, dpi=dpi)[0].data
 
 
+def _sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _build_text_result(document: TextDocument, path: Path, file_name: str) -> ExtractionResult:
+    """Text-native result: no pixels, no OCR, char-span provenance only."""
+    from engine.schema.models import (
+        ExtractionResult,
+        ExtractionStatus,
+        Page,
+        ProcessingMeta,
+        Provenance,
+        SourceInfo,
+        TextBlock,
+    )
+
+    spans = document.char_spans()
+    blocks = [
+        TextBlock(
+            text=text,
+            reading_order=order,
+            prov=[
+                Provenance(
+                    page=document.page,
+                    coord_space="text",
+                    unit="char",
+                    char_span=(start, end),
+                )
+            ],
+        )
+        for (text, order), (start, end) in zip(document.blocks, spans, strict=True)
+    ]
+    return ExtractionResult(
+        document_type="document_scan",
+        extraction_status=ExtractionStatus.COMPLETED,
+        source=SourceInfo(file_name=file_name, page=document.page, sha256=_sha256_of(path)),
+        pages=[Page(page_number=document.page)],
+        text_blocks=blocks,
+        processing=ProcessingMeta(pipeline_path=["backend", "text"]),
+    )
+
+
 def build_engine_options(options: dict[str, Any], preprocessing_name: str):
     """Map job options to engine options; explicit nulls mean "use the default".
 
@@ -255,10 +306,12 @@ def build_engine_options(options: dict[str, Any], preprocessing_name: str):
 
 
 def _process_file(jf: JobFileModel, job: JobModel, token: str | None = None) -> None:
+    from engine.backends import get_backend
     from engine.export import ExportOptions, export_batch
     from engine.industrial.pipeline import IndustrialVision
     from engine.ocr.pipeline import GeneralOCR
     from engine.ocr.tesseract_backend import TesseractEngine
+    from engine.preprocessing.errors import InputLimitError
     from engine.preprocessing.pipeline import PreprocessingPipeline
     from engine.validation.validate_result import validate_result
 
@@ -271,39 +324,47 @@ def _process_file(jf: JobFileModel, job: JobModel, token: str | None = None) -> 
 
         profile = job.profile or settings.profile
         options: dict[str, Any] = dict(job.options or {})
+        source = Path(jf.stored_path)
+        text_document = get_backend(source).load_text(source)
+        if text_document is not None:
+            if source.stat().st_size > settings.max_text_upload_mb * 1024 * 1024:
+                raise InputLimitError(
+                    f"{jf.file_name}: text input exceeds {settings.max_text_upload_mb} MB"
+                )
+            result = _build_text_result(text_document, source, jf.file_name)
+        else:
+            # The API's `profile` is a routing label (e.g. "industrial"), not a
+            # bundled preprocessing YAML name; map it to the default profile the
+            # old from_dict path effectively ran with.
+            available = set(PreprocessingPipeline.bundled_profiles())
+            preprocessing_name = profile if profile in available else "industrial_screen_photo"
+            preprocess_options, ocr_options = build_engine_options(options, preprocessing_name)
+            preprocessing = PreprocessingPipeline.from_options(preprocess_options)
+            from engine.models import ModelKey, default_factory, options_hash
 
-        # The API's `profile` is a routing label (e.g. "industrial"), not a
-        # bundled preprocessing YAML name; map it to the default profile the
-        # old from_dict path effectively ran with.
-        available = set(PreprocessingPipeline.bundled_profiles())
-        preprocessing_name = profile if profile in available else "industrial_screen_photo"
-        preprocess_options, ocr_options = build_engine_options(options, preprocessing_name)
-        preprocessing = PreprocessingPipeline.from_options(preprocess_options)
-        from engine.models import ModelKey, default_factory, options_hash
-
-        ocr_engine = default_factory.get(
-            ModelKey(
-                engine="tesseract",
-                variant=ocr_options.tesseract_lang,
-                device="cpu",
-                options_hash=options_hash(ocr_options),
-            ),
-            lambda: TesseractEngine.from_options(ocr_options),
-        )
-        logger.info(
-            "file %s effective options: preprocess=%s ocr=%s",
-            jf.id,
-            dataclasses.asdict(preprocess_options),
-            dataclasses.asdict(ocr_options),
-        )
-        vision = IndustrialVision(
-            preprocessing=preprocessing,
-            ocr=GeneralOCR.from_options([ocr_engine], ocr_options),
-        )
-        image = _load_image(Path(jf.stored_path), dpi=preprocess_options.dpi)
-        if token is not None:
-            _check_token(job.id, token)  # zombie guard after the slow OCR/vision step
-        result = vision.process(image, file_name=jf.file_name)
+            ocr_engine = default_factory.get(
+                ModelKey(
+                    engine="tesseract",
+                    variant=ocr_options.tesseract_lang,
+                    device="cpu",
+                    options_hash=options_hash(ocr_options),
+                ),
+                lambda: TesseractEngine.from_options(ocr_options),
+            )
+            logger.info(
+                "file %s effective options: preprocess=%s ocr=%s",
+                jf.id,
+                dataclasses.asdict(preprocess_options),
+                dataclasses.asdict(ocr_options),
+            )
+            vision = IndustrialVision(
+                preprocessing=preprocessing,
+                ocr=GeneralOCR.from_options([ocr_engine], ocr_options),
+            )
+            image = _load_image(source, dpi=preprocess_options.dpi)
+            if token is not None:
+                _check_token(job.id, token)  # zombie guard after the slow OCR/vision step
+            result = vision.process(image, file_name=jf.file_name)
         if options.get("category"):  # forced document category
             result.document_type = options["category"]
         result = validate_result(result)
